@@ -6,7 +6,8 @@
 #   PreToolUse        {hookSpecificOutput:{hookEventName:"PreToolUse",
 #                      permissionDecision:"deny", permissionDecisionReason:<reason>}}
 #   anything else     {decision:"block", reason:<reason>}      (UserPromptSubmit)
-# "Not blocked" is exit 0 with empty stdout. Thresholds: five_hour 95, seven_day 98.
+# "Not blocked" is exit 0 with empty stdout, or, on stale state, with only an
+# additionalContext notice (at most once per agent and 15 minutes). Thresholds: five_hour 95, seven_day 98.
 
 # shellcheck source=/dev/null  # tests/lib.sh, linted on its own
 . "$(dirname -- "$0")/lib.sh"
@@ -152,6 +153,64 @@ jq -n --argjson f "$FUTURE_2" \
   '{five_hour: {used_percentage: 99, resets_at: "soon"}, seven_day: {used_percentage: 99, resets_at: $f}}' \
   > "$HOME/.claude/rate-limit-state.json"
 assert_denied "malformed 5-hour does not mask a blocking 7-day" "7-day window at 99%"
+
+# ── stale state: warn, never block ───────────────────────────────────────────
+# run_as <agent_id> [event]  -> sets OUT and RC; an empty id is the main session
+run_as() {
+  OUT=$(jq -n --arg e "${2:-PreToolUse}" --arg a "$1" \
+    '{hook_event_name: $e, tool_name: "Bash", session_id: "main-1"}
+     + (if $a == "" then {} else {agent_id: $a, agent_type: "worker"} end)' |
+    "$TEST_SH" "$GUARD" 2>"$TEST_TMP/guard.err")
+  RC=$?
+}
+# assert_warned <name> <fragment>
+assert_warned() {
+  assert_eq "$1 (exit code)" "0" "$RC"
+  assert_eq "$1 (no decision)" "null" \
+    "$(printf '%s' "$OUT" | jq -c '.hookSpecificOutput.permissionDecision')"
+  assert_contains "$1 (notice)" \
+    "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.additionalContext // ""')" "$2"
+  assert_eq "$1 (no stderr)" "" "$(cat "$TEST_TMP/guard.err")"
+}
+# ago <seconds>: sampled at use, the suite can run for minutes on a slow machine
+ago() { echo "$(($(date +%s) - $1))"; }
+WARNED=$HOME/.claude/rate-limit-stale-warned
+
+fresh_home
+write_state 33 "$FUTURE" 20 "$FUTURE_2" "$(ago 4200)"
+run_as agent-a
+assert_warned "stale: a subagent is told" "minutes old (last known: 5-hour window at 33%)"
+run_as agent-a
+assert_eq "stale: the same agent is not told again" "" "$OUT"
+run_as agent-b
+assert_warned "stale: another agent is told" "minutes old"
+run_as ""
+assert_warned "stale: the main session is told" "minutes old"
+run_as agent-a
+assert_eq "stale: agent-a is still remembered" "" "$OUT"
+
+echo "agent-a $(ago 1000)" > "$WARNED"
+run_as agent-a
+assert_warned "stale: told again after the quiet period" "minutes old"
+assert_eq "stale: expired entries are dropped" "1" "$(grep -c agent-a "$WARNED")"
+
+fresh_home
+write_state 33 "$FUTURE" 20 "$FUTURE_2" "$(ago 4200)"
+run_as "" UserPromptSubmit
+assert_eq "stale: prompts pass silently" "" "$OUT"
+
+write_state 33 "$FUTURE" 20 "$FUTURE_2" "$(ago 600)"
+assert_allowed "ten minutes old is still fresh"
+
+write_state 99 "$PAST" 20 "$FUTURE_2" "$(ago 4200)"
+assert_allowed "stale, but the 5-hour window has reset"
+
+write_state 33 "$FUTURE" 20 "$FUTURE_2" '"soon"'
+assert_allowed "malformed updated_at"
+assert_no_file "no marker without a warning" "$WARNED"
+
+write_state 96 "$FUTURE" 20 "$FUTURE_2" "$(ago 4200)"
+assert_denied "stale and over the threshold still blocks" "5-hour window at 96%"
 
 # ── the guard does not modify state ──────────────────────────────────────────
 write_state 99 "$FUTURE" 10 "$FUTURE_2"

@@ -78,5 +78,5 @@ rm -f "$lock_file" 2>/dev/null
 reset_human=$(date -d "@$target_resets_at" '+%Y-%m-%d %H:%M %Z' 2>/dev/null)
 [ -z "$reset_human" ] && reset_human="timestamp $target_resets_at"
 
-echo "Rate limit window '$target_label' has reset (was blocking until ${reset_human}). Re-check ~/.claude/rate-limit-state.json - if no window is over its threshold anymore, resume the paused task now without waiting for further user input." 1>&2
+echo "Rate limit window '$target_label' has reset (was blocking until ${reset_human}). Re-check ~/.claude/rate-limit-state.json (it may be stale: a window whose resets_at has passed no longer counts) - if no window is over its threshold anymore, resume the paused task now without waiting for further user input." 1>&2
 exit 2

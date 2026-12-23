@@ -72,16 +72,16 @@ fresh_home() {
   mkdir -p "$HOME/.claude"
 }
 
-# write_state <five_used> <five_resets> <seven_used> <seven_resets>
+# write_state <five_used> <five_resets> <seven_used> <seven_resets> [updated_at, default now]
 # Writes ~/.claude/rate-limit-state.json in the schema statusline-command.sh
 # produces. An argument of "null" for the used value yields a JSON null window.
 # The values are kept as given (strings stay strings), so malformed fixtures work.
 write_state() {
-  jq -n --arg fu "$1" --arg fr "$2" --arg su "$3" --arg sr "$4" '
+  jq -n --arg fu "$1" --arg fr "$2" --arg su "$3" --arg sr "$4" --argjson at "${5:-$(date +%s)}" '
     def num: if test("^[0-9.]+$") then tonumber else . end;
     def win(u; r): if u == "null" then null
       else {used_percentage: (u | num), resets_at: (r | num)} end;
-    {five_hour: win($fu; $fr), seven_day: win($su; $sr), updated_at: 0}
+    {five_hour: win($fu; $fr), seven_day: win($su; $sr), updated_at: $at}
   ' > "$HOME/.claude/rate-limit-state.json"
 }
 
