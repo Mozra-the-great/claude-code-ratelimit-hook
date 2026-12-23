@@ -26,7 +26,7 @@ rate-limit-state.json   {five_hour:{used_percentage,resets_at}, seven_day:{…},
         │
         ├──► rate-limit-guard.sh    PreToolUse + UserPromptSubmit, blocking
         │    Over threshold and not past resets_at? Deny the call with a reason
-        │    naming the reset time. State older than 15 minutes? Warn the agent.
+        │    naming the reset time. State stale or unreadable? Warn the agent.
         │
         └──► rate-limit-waiter.sh   PreToolUse + UserPromptSubmit, async
              Sleeps until the soonest blocking reset, then exits 2 so the harness
@@ -103,13 +103,28 @@ log. The guard and waiter read the file and nothing else, so no changes are need
 the producer.
 
 **Percentages are only as fresh as the last statusline render.** With `refreshInterval` that
-is about 30 seconds in an interactive session. If the file is older than 15 minutes
-(`stale_after` in `rate-limit-guard.sh`) and the 5-hour window has not reset, the guard adds a
-notice to the tool call, at most once per agent and 15 minutes: usage may be higher than
-known, save your progress. It does not block on stale data alone, because nothing guarantees
-that the file is ever refreshed. A cached window whose `resets_at` has passed never blocks.
-The age is that of the last write by *any* session, so an idle interactive session can hide
-that a headless one next to it is not reporting.
+is about 30 seconds in an interactive session. When the guard cannot trust the file, it does
+not block, because nothing guarantees that the file is ever refreshed. It adds a notice to the
+tool call instead, at most once per agent and 15 minutes: usage may be higher than known, save
+your progress. What the guard does with each state:
+
+| State file | Guard |
+|---|---|
+| A window is over its threshold and not past `resets_at` | blocks, however old the file is |
+| Older than 15 minutes (`stale_after`), also if the 5-hour window has reset since | notice |
+| `updated_at` more than 15 minutes in the future (wrong clock) | notice |
+| Empty, broken, or with unusable fields | notice |
+| Missing | silent: no statusline, or an account without usage limits |
+
+A block ends at the cached `resets_at` at the latest, by the local clock. A clock that runs
+behind therefore blocks for longer. The age is that of the last write by *any* session, so an
+idle interactive session can hide that a headless one next to it is not reporting.
+
+**A subagent can still run into the limit**, because the notice does not stop it. The hooks do
+not resume anything in that case. Claude Code itself
+[waits for the reset and continues](https://code.claude.com/docs/en/interactive-mode#wait-for-a-usage-limit-to-reset)
+when the limit stops an interactive session (v2.1.234 or later, on by default); its docs do not
+promise that for a background subagent.
 
 **A limit that is raised mid-window can stay blocked.** If the session that stored the higher
 percentage is gone, the other sessions cannot lower it. Delete

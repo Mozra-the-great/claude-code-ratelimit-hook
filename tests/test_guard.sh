@@ -6,8 +6,9 @@
 #   PreToolUse        {hookSpecificOutput:{hookEventName:"PreToolUse",
 #                      permissionDecision:"deny", permissionDecisionReason:<reason>}}
 #   anything else     {decision:"block", reason:<reason>}      (UserPromptSubmit)
-# "Not blocked" is exit 0 with empty stdout, or, on stale state, with only an
-# additionalContext notice (at most once per agent and 15 minutes). Thresholds: five_hour 95, seven_day 98.
+# "Not blocked" is exit 0 with empty stdout, or, on stale or unreadable state, with only an
+# additionalContext notice (at most once per agent and 15 minutes).
+# Thresholds: five_hour 95, seven_day 98.
 
 # shellcheck source=/dev/null  # tests/lib.sh, linted on its own
 . "$(dirname -- "$0")/lib.sh"
@@ -48,12 +49,6 @@ assert_denied() {
 # ── no data: fail open ───────────────────────────────────────────────────────
 fresh_home
 assert_allowed "no state file"
-
-echo 'not json at all' > "$HOME/.claude/rate-limit-state.json"
-assert_allowed "malformed state file"
-
-echo '{}' > "$HOME/.claude/rate-limit-state.json"
-assert_allowed "empty state object"
 
 write_state null 0 null 0
 assert_allowed "both windows null"
@@ -131,29 +126,6 @@ assert_contains "UserPromptSubmit reason" "$(printf '%s' "$OUT" | jq -r '.reason
 assert_eq "UserPromptSubmit has no PreToolUse envelope" "null" \
   "$(printf '%s' "$OUT" | jq -c '.hookSpecificOutput')"
 
-# ── malformed fields are ignored, never an error ─────────────────────────────
-NOW_MALFORMED=soon
-write_state 99 "$NOW_MALFORMED" 10 "$FUTURE_2"
-assert_allowed "non-numeric resets_at"
-
-for bad in 12abc -5 1.5 ""; do
-  jq -n --arg r "$bad" '{five_hour: {used_percentage: 99, resets_at: $r}, seven_day: null}' \
-    > "$HOME/.claude/rate-limit-state.json"
-  assert_allowed "resets_at '$bad' is ignored"
-done
-
-echo '{"five_hour": {"used_percentage": 99}, "seven_day": null}' > "$HOME/.claude/rate-limit-state.json"
-assert_allowed "missing resets_at"
-
-jq -n --argjson f "$FUTURE" '{five_hour: {resets_at: $f}, seven_day: null}' > "$HOME/.claude/rate-limit-state.json"
-assert_allowed "missing used_percentage"
-
-# a broken 5-hour entry must not hide a valid, blocking 7-day entry
-jq -n --argjson f "$FUTURE_2" \
-  '{five_hour: {used_percentage: 99, resets_at: "soon"}, seven_day: {used_percentage: 99, resets_at: $f}}' \
-  > "$HOME/.claude/rate-limit-state.json"
-assert_denied "malformed 5-hour does not mask a blocking 7-day" "7-day window at 99%"
-
 # ── stale state: warn, never block ───────────────────────────────────────────
 # run_as <agent_id> [event]  -> sets OUT and RC; an empty id is the main session
 run_as() {
@@ -202,12 +174,91 @@ assert_eq "stale: prompts pass silently" "" "$OUT"
 write_state 33 "$FUTURE" 20 "$FUTURE_2" "$(ago 600)"
 assert_allowed "ten minutes old is still fresh"
 
-write_state 99 "$PAST" 20 "$FUTURE_2" "$(ago 4200)"
-assert_allowed "stale, but the 5-hour window has reset"
-
-write_state 33 "$FUTURE" 20 "$FUTURE_2" '"soon"'
-assert_allowed "malformed updated_at"
 assert_no_file "no marker without a warning" "$WARNED"
+
+# the old window no longer counts, but nothing is known about the current one
+write_state 99 "$PAST" 20 "$FUTURE_2" "$(ago 4200)"
+run_as agent-a
+assert_warned "stale, 5-hour window has reset" "a 5-hour window that has reset since"
+
+fresh_home
+write_state null 0 20 "$FUTURE_2" "$(ago 4200)"
+run_as agent-a
+assert_warned "stale, no 5-hour window" "no 5-hour window"
+
+# ── wrong clock ──────────────────────────────────────────────────────────────
+fresh_home
+write_state 33 "$FUTURE" 20 "$FUTURE_2" "$(ago -600)"
+assert_allowed "ten minutes ahead is tolerated"
+
+write_state 33 "$FUTURE" 20 "$FUTURE_2" "$(ago -86400)"
+run_as agent-a
+assert_warned "state from the future" "dated in the future"
+
+echo "agent-a $(ago -86400)" > "$WARNED"
+run_as agent-a
+assert_warned "a marker from the future does not mute the notice" "dated in the future"
+
+# ── unreadable state: warn, never block, never an error ──────────────────────
+# `sleep` (the pause before the second look) is stubbed. DURING_SLEEP says what happens to
+# the state file meanwhile: "delete", or the path of a file that replaces it.
+mkdir -p "$TEST_TMP/bin"
+cat > "$TEST_TMP/bin/sleep" <<'STUB'
+#!/bin/sh
+case "${DURING_SLEEP:-}" in
+  "") ;;
+  delete) rm -f "$STATE" ;;
+  *) cp "$DURING_SLEEP" "$STATE" ;;
+esac
+STUB
+chmod +x "$TEST_TMP/bin/sleep"
+PATH=$TEST_TMP/bin:$PATH
+STATE=$HOME/.claude/rate-limit-state.json
+
+# assert_unreadable <name> <file content>
+assert_unreadable() {
+  rm -f "$WARNED"
+  printf '%s' "$2" > "$STATE"
+  run_as agent-a
+  assert_warned "$1" "unreadable"
+  run_as agent-a
+  assert_eq "$1 (only once)" "" "$OUT"
+}
+
+fresh_home
+AT=$(ago 0)
+assert_unreadable "empty file" ""
+assert_unreadable "half-written file" '{"five_hour": {"used_perc'
+assert_unreadable "not json" "not json at all"
+assert_unreadable "not an object" "[]"
+assert_unreadable "empty object" "{}"
+assert_unreadable "malformed updated_at" '{"five_hour": null, "seven_day": null, "updated_at": "soon"}'
+for bad in '"soon"' '"12abc"' -5 1.5 '""' null; do
+  assert_unreadable "resets_at $bad" \
+    "{\"five_hour\": {\"used_percentage\": 99, \"resets_at\": $bad}, \"seven_day\": null, \"updated_at\": $AT}"
+done
+assert_unreadable "missing used_percentage" \
+  "{\"five_hour\": {\"resets_at\": $FUTURE}, \"seven_day\": null, \"updated_at\": $AT}"
+
+# a broken 5-hour entry must not hide a valid, blocking 7-day entry
+write_state 99 soon 99 "$FUTURE_2"
+assert_denied "malformed 5-hour does not mask a blocking 7-day" "7-day window at 99%"
+
+# a file that is whole (or gone) at the second look was only being replaced
+rm -f "$WARNED"
+write_state 33 "$FUTURE" 20 "$FUTURE_2"
+cp "$STATE" "$TEST_TMP/good.json"
+echo '{"five_h' > "$STATE"
+DURING_SLEEP=$TEST_TMP/good.json
+export DURING_SLEEP STATE
+run_as agent-a
+assert_eq "repaired at the second look: no notice" "" "$OUT"
+echo '{"five_h' > "$STATE"
+DURING_SLEEP=delete
+run_as agent-a
+assert_eq "gone at the second look: no notice" "" "$OUT"
+assert_no_file "no marker after a false alarm" "$WARNED"
+unset DURING_SLEEP
 
 write_state 96 "$FUTURE" 20 "$FUTURE_2" "$(ago 4200)"
 assert_denied "stale and over the threshold still blocks" "5-hour window at 96%"

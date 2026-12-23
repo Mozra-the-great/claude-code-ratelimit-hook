@@ -52,37 +52,60 @@ check_window "5-hour" "five_hour" "$threshold_five_hour"
 [ -z "$block_reason" ] && check_window "7-day" "seven_day" "$threshold_seven_day"
 
 # Nothing over its threshold - but the numbers are only worth something while the
-# statusline keeps writing them. A stale file cannot justify a block (it might never be
-# refreshed, e.g. in a headless session), so tell the agent once per stale_after instead.
-warn_if_stale() {
-  [ "$event" = "PreToolUse" ] || return
-  updated_at=$(jq -r '.updated_at // empty' "$state_file" 2>/dev/null)
-  used=$(jq -r '.five_hour.used_percentage // empty' "$state_file" 2>/dev/null)
-  resets_at=$(jq -r '.five_hour.resets_at // empty' "$state_file" 2>/dev/null)
-  [ -z "$used" ] && return
-  case "$updated_at" in ''|*[!0-9]*) return ;; esac
-  case "$resets_at" in ''|*[!0-9]*) return ;; esac
-  [ "$now" -ge "$resets_at" ] && return
-  age=$((now - updated_at))
-  [ "$age" -le "$stale_after" ] && return
+# statusline keeps writing them. Missing knowledge cannot justify a block (the file might
+# never be refreshed, e.g. in a headless session), so tell the agent once per stale_after.
 
-  # "<agent or session id> <time of last warning>" per line, expired lines are dropped.
+# Prints why the state cannot be trusted, or nothing if it can.
+state_problem() {
+  jq -rs --argjson now "$now" --argjson max "$stale_after" '
+    # A window may be absent (null). Otherwise it needs the fields check_window can use.
+    def usable: . == null or (type == "object"
+      and (.used_percentage | tostring | test("^[0-9]+([.][0-9]+)?$"))
+      and (.resets_at | tostring | test("^[0-9]+$")));
+    .[0] as $s
+    | if ($s | type) != "object" or ($s.updated_at | type) != "number"
+        or ([$s.five_hour, $s.seven_day] | all(usable) | not) then "unreadable"
+      elif $now - $s.updated_at > $max then
+        "\(($now - $s.updated_at) / 60 | floor) minutes old (last known: "
+        + (if $s.five_hour == null then "no 5-hour window"
+           elif ($s.five_hour.resets_at | tonumber) <= $now then "a 5-hour window that has reset since"
+           else "5-hour window at \($s.five_hour.used_percentage)%" end) + ")"
+      elif $s.updated_at - $now > $max then "dated in the future (is the system clock right?)"
+      else empty end' "$state_file" 2>/dev/null || echo "unreadable"
+}
+
+warn_if_unknown() {
+  [ "$event" = "PreToolUse" ] || return
+  problem=$(state_problem)
+  [ -z "$problem" ] && return
+
+  # "<agent or session id> <time of last warning>" per line, expired lines are dropped
+  # (also those from the future, else a corrected clock would mute the notice).
   warned_file="$HOME/.claude/rate-limit-stale-warned"
   who=$(printf '%s' "$input" | jq -r '.agent_id // .session_id // "unknown" | tostring | gsub("[^A-Za-z0-9_-]"; "")')
-  recent=$(awk -v now="$now" -v ttl="$stale_after" '$2 + ttl > now' "$warned_file" 2>/dev/null)
+  recent=$(awk -v now="$now" -v ttl="$stale_after" '$2 + ttl > now && $2 <= now + ttl' "$warned_file" 2>/dev/null)
   case "
 $recent" in *"
 $who "*) return ;; esac
+
+  # A read can collide with the statusline replacing the file: look again before warning.
+  if [ "$problem" = "unreadable" ]; then
+    sleep 1
+    [ -f "$state_file" ] || return
+    problem=$(state_problem)
+    [ -z "$problem" ] && return
+  fi
+
   printf '%s\n%s %s\n' "$recent" "$who" "$now" > "$warned_file.tmp.$$" 2>/dev/null &&
     mv -f "$warned_file.tmp.$$" "$warned_file" 2>/dev/null
   rm -f "$warned_file.tmp.$$" 2>/dev/null
 
-  jq -n --arg text "Claude Code usage data is $((age / 60)) minutes old (last known: 5-hour window at ${used}%). Real usage may be much higher, and the rate-limit guard cannot see it. This call was not blocked, but save your progress now (e.g. commit finished work) and avoid long steps that would be left half-done if the limit is hit." \
+  jq -n --arg text "Claude Code usage data is $problem. Real usage may be much higher than known, and the rate-limit guard cannot see it. This call was not blocked, but save your progress now (e.g. commit finished work) and avoid long steps that would be left half-done if the limit is hit." \
     '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $text}}'
 }
 
 if [ -z "$block_reason" ]; then
-  warn_if_stale
+  warn_if_unknown
   exit 0
 fi
 
