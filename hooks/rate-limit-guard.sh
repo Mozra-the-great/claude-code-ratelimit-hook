@@ -17,6 +17,8 @@ esac
 state_file="$HOME/.claude/rate-limit-state.json"
 threshold_five_hour=95
 threshold_seven_day=98
+# State older than this many seconds is stale: warn, but do not block (see below).
+stale_after=900
 
 [ -f "$state_file" ] || exit 0
 
@@ -49,7 +51,40 @@ check_window() {
 check_window "5-hour" "five_hour" "$threshold_five_hour"
 [ -z "$block_reason" ] && check_window "7-day" "seven_day" "$threshold_seven_day"
 
-[ -z "$block_reason" ] && exit 0
+# Nothing over its threshold - but the numbers are only worth something while the
+# statusline keeps writing them. A stale file cannot justify a block (it might never be
+# refreshed, e.g. in a headless session), so tell the agent once per stale_after instead.
+warn_if_stale() {
+  [ "$event" = "PreToolUse" ] || return
+  updated_at=$(jq -r '.updated_at // empty' "$state_file" 2>/dev/null)
+  used=$(jq -r '.five_hour.used_percentage // empty' "$state_file" 2>/dev/null)
+  resets_at=$(jq -r '.five_hour.resets_at // empty' "$state_file" 2>/dev/null)
+  [ -z "$used" ] && return
+  case "$updated_at" in ''|*[!0-9]*) return ;; esac
+  case "$resets_at" in ''|*[!0-9]*) return ;; esac
+  [ "$now" -ge "$resets_at" ] && return
+  age=$((now - updated_at))
+  [ "$age" -le "$stale_after" ] && return
+
+  # "<agent or session id> <time of last warning>" per line, expired lines are dropped.
+  warned_file="$HOME/.claude/rate-limit-stale-warned"
+  who=$(printf '%s' "$input" | jq -r '.agent_id // .session_id // "unknown" | tostring | gsub("[^A-Za-z0-9_-]"; "")')
+  recent=$(awk -v now="$now" -v ttl="$stale_after" '$2 + ttl > now' "$warned_file" 2>/dev/null)
+  case "
+$recent" in *"
+$who "*) return ;; esac
+  printf '%s\n%s %s\n' "$recent" "$who" "$now" > "$warned_file.tmp.$$" 2>/dev/null &&
+    mv -f "$warned_file.tmp.$$" "$warned_file" 2>/dev/null
+  rm -f "$warned_file.tmp.$$" 2>/dev/null
+
+  jq -n --arg text "Claude Code usage data is $((age / 60)) minutes old (last known: 5-hour window at ${used}%). Real usage may be much higher, and the rate-limit guard cannot see it. This call was not blocked, but save your progress now (e.g. commit finished work) and avoid long steps that would be left half-done if the limit is hit." \
+    '{hookSpecificOutput: {hookEventName: "PreToolUse", additionalContext: $text}}'
+}
+
+if [ -z "$block_reason" ]; then
+  warn_if_stale
+  exit 0
+fi
 
 case "$event" in
   PreToolUse)

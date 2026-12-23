@@ -82,4 +82,57 @@ run_statusline "$payload"
 guard_out=$(printf '%s' '{"hook_event_name": "PreToolUse", "tool_name": "Bash"}' | "$TEST_SH" "$GUARD" 2>/dev/null)
 assert_eq "chain: the guard releases once the cache drops" "" "$guard_out"
 
+# ── several sessions share the file ──────────────────────────────────────────
+# report <session> <five_used> <five_resets>   (seven_day stays at 5%)
+report() {
+  run_statusline "$(jq -n --arg s "$1" --argjson u "$2" --argjson r "$3" --argjson f "$FUTURE" '{
+    session_id: $s,
+    rate_limits: {five_hour: {used_percentage: $u, resets_at: $r},
+                  seven_day: {used_percentage: 5, resets_at: ($f + 90000)}}}')"
+}
+five() { jq -r '"\(.five_hour.used_percentage) \(.five_hour.resets_at)"' "$STATE"; }
+
+fresh_home
+report busy 96 "$FUTURE"
+report idle 33 "$FUTURE"
+assert_eq "an idle session cannot lower the value" "96 $FUTURE" "$(five)"
+assert_eq "an idle session still renders its own value" "5h:33% 7d:5%" "$OUT"
+report idle 33 "$((FUTURE + 2))"
+assert_eq "a jittering reset time is the same window" "96 $FUTURE" "$(five)"
+report other 97 "$FUTURE"
+assert_eq "another session can raise it" "97 $FUTURE" "$(five)"
+report other 40 "$FUTURE"
+assert_eq "the session that stored it can lower it" "40 $FUTURE" "$(five)"
+
+report busy 3 "$((FUTURE + 18000))"
+assert_eq "a later window replaces the old one" "3 $((FUTURE + 18000))" "$(five)"
+report idle 99 "$FUTURE"
+assert_eq "an earlier window does not come back" "3 $((FUTURE + 18000))" "$(five)"
+
+run_statusline '{"session_id": "idle", "rate_limits": {"five_hour": null}}'
+assert_eq "a window missing in one session is kept" "3 $((FUTURE + 18000))" "$(five)"
+
+write_state 99 "$((NOW - 10))" 5 "$FUTURE"
+report idle 1 "$FUTURE"
+assert_eq "an expired window is always replaced" "1 $FUTURE" "$(five)"
+
+for broken in 'not json' '[]' '{"five_hour": 7}' ''; do
+  printf '%s' "$broken" > "$STATE"
+  report idle 12 "$FUTURE"
+  assert_eq "broken cache '$broken' is replaced" "12 $FUTURE" "$(five)"
+done
+
+report '../../evil id' 13 "$FUTURE"
+assert_eq "session id with path characters" "13 $FUTURE" "$(five)"
+assert_eq "no temp files left behind" "rate-limit-state.json" "$(ls -A "$HOME/.claude")"
+
+# parallel writers: the file is complete JSON at any time and never loses the window
+for i in 1 2 3 4 5 6; do report "s$i" "$((50 + i))" "$FUTURE" & done
+wait
+assert_eq "parallel writers leave valid state" "$FUTURE" "$(jq -r '.five_hour.resets_at' "$STATE")"
+
+# ── settings snippet ─────────────────────────────────────────────────────────
+assert_eq "the snippet refreshes the statusline while idle" "true" \
+  "$(jq '.statusLine.refreshInterval | type == "number" and . >= 1 and . <= 60' "$ROOT/settings.snippet.json")"
+
 finish "test_statusline"

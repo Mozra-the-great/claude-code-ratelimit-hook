@@ -11,7 +11,8 @@ dest_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 for name in statusline-command.sh rate-limit-guard.sh rate-limit-waiter.sh; do
   rm -f "$dest_dir/$name"
 done
-rm -f "$dest_dir/rate-limit-state.json" "$dest_dir/rate-limit-wait.lock"
+rm -f "$dest_dir/rate-limit-state.json" "$dest_dir"/rate-limit-state.json.tmp.* \
+  "$dest_dir/rate-limit-wait.lock" "$dest_dir/rate-limit-stale-warned"
 
 cat <<EOF
 Removed the scripts and state from $dest_dir.

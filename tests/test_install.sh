@@ -159,12 +159,15 @@ fresh_home
 "$TEST_SH" "$INSTALL" > /dev/null 2>&1
 echo '{"keep": true}' > "$DEST/settings.json"
 echo '{}' > "$DEST/rate-limit-state.json"
+echo '{}' > "$DEST/rate-limit-state.json.tmp.abc"
+echo "a 1" > "$DEST/rate-limit-stale-warned"
 echo '{}' > "$DEST/rate-limit-wait.lock"
 echo 'x' > "$DEST/unrelated.txt"
 OUT=$("$TEST_SH" "$UNINSTALL" 2>&1)
 assert_eq "uninstall: exit code" "0" "$?"
 assert_contains "uninstall: manual follow-up is announced" "$OUT" "Still to do by hand"
-for s in $SCRIPTS rate-limit-state.json rate-limit-wait.lock; do
+for s in $SCRIPTS rate-limit-state.json rate-limit-state.json.tmp.abc \
+  rate-limit-stale-warned rate-limit-wait.lock; do
   assert_no_file "uninstall: $s removed" "$DEST/$s"
 done
 assert_file "uninstall: settings.json left alone" "$DEST/settings.json"

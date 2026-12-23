@@ -26,7 +26,7 @@ rate-limit-state.json   {five_hour:{used_percentage,resets_at}, seven_day:{…},
         │
         ├──► rate-limit-guard.sh    PreToolUse + UserPromptSubmit, blocking
         │    Over threshold and not past resets_at? Deny the call with a reason
-        │    naming the reset time.
+        │    naming the reset time. State older than 15 minutes? Warn the agent.
         │
         └──► rate-limit-waiter.sh   PreToolUse + UserPromptSubmit, async
              Sleeps until the soonest blocking reset, then exits 2 so the harness
@@ -36,7 +36,16 @@ rate-limit-state.json   {five_hour:{used_percentage,resets_at}, seven_day:{…},
 Thresholds are 95% for the 5-hour window and 98% for the 7-day one, set at the top of
 `rate-limit-guard.sh` and `rate-limit-waiter.sh`.
 
-Two details worth knowing:
+Some details worth knowing:
+
+- The snippet sets [`refreshInterval: 30`](https://code.claude.com/docs/en/statusline) on the
+  statusline. Without it the statusline is only re-run on events of the main session, which
+  go quiet while that session waits for a background subagent, so the guard would judge the
+  subagent's tool calls by an old percentage.
+- Every open session writes the same state file, and each knows only the usage from its own
+  last API response. The statusline script therefore merges: the later window wins, and
+  within one window the higher percentage wins, so an idle session cannot hide the usage of
+  a busy one. Only the session that stored a value can lower it.
 
 - The guard **whitelists** `ScheduleWakeup`, `CronCreate`, `CronDelete` and `CronList`, so
   the model can still arrange its own resume while everything else is blocked.
@@ -62,13 +71,16 @@ settings snippet refers to `bash ~/.claude/<name>.sh`.
 Then merge `settings.snippet.json` into `~/.claude/settings.json` — it contains only the
 `statusLine` and `hooks` entries, nothing else. `install.sh` prints a `jq` one-liner for it.
 
+**Upgrading from an earlier version:** the scripts alone are not enough, also add
+`"refreshInterval": 30` to the `statusLine` entry of your `settings.json`.
+
 Restart Claude Code and confirm the cache is being fed:
 
 ```sh
 cat ~/.claude/rate-limit-state.json
 ```
 
-A fresh `updated_at` means it works. Remove with `./uninstall.sh`.
+A fresh `updated_at` that keeps moving while the session is idle means it works. Remove with `./uninstall.sh`.
 
 ### Requirements
 
@@ -90,16 +102,18 @@ a drop-in source — for example a watcher parsing usage-limit messages out of t
 log. The guard and waiter read the file and nothing else, so no changes are needed to swap
 the producer.
 
-**The waiter's `timeout` may cut a long wait short.** The snippet sets `timeout: 610000` on
-the async waiter. If the harness reads that as milliseconds (~10 minutes), a wait on the
-7-day window will be killed before the sleep finishes; the 5-hour window is usually fine
-because you rarely sit near a full window length. If you hit this, make the waiter sleep in
-chunks — `min(remaining, 540)` per firing — and let the next hook firing re-arm it, instead
-of one long sleep.
+**Percentages are only as fresh as the last statusline render.** With `refreshInterval` that
+is about 30 seconds in an interactive session. If the file is older than 15 minutes
+(`stale_after` in `rate-limit-guard.sh`) and the 5-hour window has not reset, the guard adds a
+notice to the tool call, at most once per agent and 15 minutes: usage may be higher than
+known, save your progress. It does not block on stale data alone, because nothing guarantees
+that the file is ever refreshed. A cached window whose `resets_at` has passed never blocks.
+The age is that of the last write by *any* session, so an idle interactive session can hide
+that a headless one next to it is not reporting.
 
-**Percentages are only as fresh as the last statusline render.** The guard treats a cached
-window whose `resets_at` has already passed as not blocking, so stale state expires on its
-own rather than blocking forever.
+**A limit that is raised mid-window can stay blocked.** If the session that stored the higher
+percentage is gone, the other sessions cannot lower it. Delete
+`~/.claude/rate-limit-state.json`; it is rebuilt on the next statusline render.
 
 ## Tests
 
