@@ -46,7 +46,6 @@ Some details worth knowing:
   last API response. The statusline script therefore merges: the later window wins, and
   within one window the higher percentage wins, so an idle session cannot hide the usage of
   a busy one. Only the session that stored a value can lower it.
-
 - The guard **whitelists** `ScheduleWakeup`, `CronCreate`, `CronDelete` and `CronList`, so
   the model can still arrange its own resume while everything else is blocked.
 - The waiter dedupes through `~/.claude/rate-limit-wait.lock`, holding `{resets_at, pid}`
@@ -80,7 +79,8 @@ Restart Claude Code and confirm the cache is being fed:
 cat ~/.claude/rate-limit-state.json
 ```
 
-A fresh `updated_at` that keeps moving while the session is idle means it works. Remove with `./uninstall.sh`.
+A fresh `updated_at` that keeps moving while the session is idle means it works.
+Remove with `./uninstall.sh`.
 
 ### Requirements
 
